@@ -260,6 +260,38 @@ def history_layers(history: list[dict[str, Any]], new_ids: set[str], tariff) -> 
     return {"layers": layers, "units": round(units, 3), "amount": round(amount, 2)}
 
 
+def add_credit(anchor: dict[str, Any], new_top_ups: dict[str, Any]) -> dict[str, Any]:
+    """The anchor with top-ups made during its session (from history_layers).
+
+    The login snapshot doesn't change until the next sign-in, so they're kept
+    apart ("credited") rather than added to its units and balance, which must
+    stay as USMS showed them to tell a new session from the same one.
+    """
+    old = anchor.get("credited") or {"units": 0.0, "amount": 0.0, "layers": []}
+    return {
+        **anchor,
+        "credited": {
+            "units": round(old["units"] + new_top_ups["units"], 3),
+            "amount": round(old["amount"] + new_top_ups["amount"], 2),
+            "layers": old["layers"] + new_top_ups["layers"],
+        },
+    }
+
+
+def with_credit(anchor: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The anchor as USMS would show it now: login snapshot plus top-ups since."""
+    credit = (anchor or {}).get("credited")
+    if not credit:
+        return anchor
+    layers = anchor.get("layers")
+    return {
+        **anchor,
+        "units": round(anchor["units"] + credit["units"], 3),
+        "balance": round(anchor["balance"] + credit["amount"], 2),
+        "layers": layers + credit["layers"] if layers is not None else None,
+    }
+
+
 def last_top_up(history: list[dict[str, Any]]) -> dict[str, Any]:
     """The most recent top-up, for the planner's attributes."""
     if not history:

@@ -534,3 +534,63 @@ def test_last_top_up():
         "last_top_up_units": 3320.0,
     }
     assert usage.last_top_up([]) == {}
+
+
+# ----- Top-ups made during a session -----
+
+
+def test_a_top_up_during_the_session_is_credited_at_once():
+    # Real 1 Dec: signed in 10:35 at 29.041 kWh / B$2.90, then B$200 and B$50
+    # at 11:24 and 11:26. USMS's snapshot stays at sign-in until the next one.
+    anchor = usage.make_anchor(
+        29.041, 2.90, dt.date(2026, 12, 1), {"2026-12-01": 56.533}, approximate=False,
+        start=dt.date(2026, 11, 28), layers=[[29.041, 0.1]], signed_in="2026-12-01T10:35:39",
+    )
+    december = [
+        _top_up("2026-12-01T11:24:03", 200.0, 2820.0, "T4"),
+        _top_up("2026-12-01T11:26:25", 50.0, 500.0, "T5"),
+    ]
+    credit = usage.history_layers(december, {"T4", "T5"}, usage.ELECTRIC_TARIFF)
+    anchor = usage.add_credit(anchor, credit)
+
+    # The snapshot itself is untouched, so this is still the same session.
+    assert (anchor["units"], anchor["balance"]) == (29.041, 2.90)
+
+    # 18:20: 77.067 kWh more posted today.
+    now = {"2026-12-01": 81.867}
+    current = usage.current_readings(
+        usage.with_credit(anchor), now, dt.date(2026, 11, 28), rate=None, tariff=usage.ELECTRIC_TARIFF
+    )
+    # USMS showed 3,323.707 kWh / B$250.37 at the 18:20 sign-in.
+    assert current["remaining_unit"] == 3323.707
+    assert current["remaining_balance"] == 250.37
+
+
+def test_credit_from_two_reads_adds_up():
+    anchor = {"units": 10.0, "balance": 1.0, "layers": [[10.0, 0.1]]}
+    anchor = usage.add_credit(anchor, {"layers": [[600.0, 0.01]], "units": 600.0, "amount": 6.0})
+    anchor = usage.add_credit(anchor, {"layers": [[100.0, 0.08]], "units": 100.0, "amount": 8.0})
+    now = usage.with_credit(anchor)
+    assert (now["units"], now["balance"]) == (710.0, 15.0)
+    assert now["layers"] == [[10.0, 0.1], [600.0, 0.01], [100.0, 0.08]]
+    assert usage.with_credit({"units": 1.0}) == {"units": 1.0}
+    assert usage.with_credit(None) is None
+
+
+def test_next_sign_in_after_a_credited_top_up_is_plain_usage():
+    # The top-up is in top_up_seen, so there are no new ones at sign-in: the
+    # drop from snapshot + credit to the new snapshot is usage.
+    anchor = usage.add_credit(
+        {"units": 29.041, "balance": 2.90, "layers": [[29.041, 0.1]]},
+        usage.history_layers(
+            [_top_up("2026-12-01T11:24:03", 250.0, 3320.0, "T4")], {"T4"}, usage.ELECTRIC_TARIFF
+        ),
+    )
+    nothing = {"layers": [], "units": 0.0, "amount": 0.0}
+
+    layers, _, amount = usage.settle_layers(
+        usage.with_credit(anchor), 3323.707, 250.37, 0.0, usage.ELECTRIC_TARIFF, OCTOBER, nothing
+    )
+
+    assert amount is None
+    assert layers == [[3.707, 0.1], [600.0, 0.01], [1400.0, 0.08], [1320.0, 0.1]]

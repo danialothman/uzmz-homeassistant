@@ -127,6 +127,10 @@ If USMS asks for a captcha, or the attempt fails for any other reason, you get t
 
 Readings pause while it waits, and the usage reports fill in the gap afterwards. The example dashboard shows a **Signing in again soon** banner meanwhile. If Home Assistant restarts during the wait, it carries on from the same end time and still only tries once.
 
+### Sign In Again button
+
+With **Remember password** on, `button.uzmz_integration_sign_in_again` (on the **UZMZ Integration** device) signs in now instead of waiting: for fresh figures, or straight after the session ended when you know you're not using the website or app. Each press is **one** attempt with the saved password, like automatic sign-in. If USMS asks for a captcha or rejects the password, it stops and says so; sign in with **Reconfigure** instead. Like any sign-in, it ends a USMS website or app session that's open at the time.
+
 ### Options
 
 Go to **Settings** → **Devices & Services** → **UZMZ** → **Configure** to change:
@@ -228,7 +232,7 @@ What this means in practice:
 
 The [top-up reminder](#top-up-reminder) automation tells you near the end of the month if the cheapest units are still unbought. To try other amounts, the unofficial [USMS Calculator](https://usmscalculator.brunei.app/topup) works the same way.
 
-**After a top-up**, the readings don't include it until the next sign-in. To sign in straight away, go to **Settings** → **Devices & Services** → **UZMZ** → ⋮ → **Reconfigure** and solve the captcha.
+**After a top-up**, UZMZ adds it within the next update (an hour by default): it reads USMS's top-up list every update, so it doesn't need to sign in again. That works for top-ups on the USMS website or app, Quick Top Up and counters alike. Signing in on the website or app still ends UZMZ's session, so Quick Top Up is the easier way.
 
 ## Helper sensors (optional)
 

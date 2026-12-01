@@ -4,11 +4,11 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.components.persistent_notification import async_create, async_dismiss
 
 from .api import InvalidCredentials, SessionExpired, USMSClient, USMSError
@@ -41,6 +41,8 @@ from .const import (
 from .usage import (
     ELECTRIC_TARIFF,
     WATER_TARIFF,
+    add_credit,
+    with_credit,
     average_daily_use,
     current_readings,
     history_layers,
@@ -104,6 +106,7 @@ class UZMZDataUpdateCoordinator(DataUpdateCoordinator):
         self._session_expired = False
         self._auto_sign_in_timer: Optional[CALLBACK_TYPE] = None
         self._auto_sign_in_error: Optional[str] = None
+        self._signing_in = False
         self._meters_checked = False
         # Meters whose statistics have history (checked once per start).
         self._history_ready: set[str] = set()
@@ -243,41 +246,49 @@ class UZMZDataUpdateCoordinator(DataUpdateCoordinator):
                 readings["usage_updated"] = changed[meter]
 
             # USMS's own top-up list: exact amounts, even from before setup.
-            # Read at each sign-in (when the snapshot can include new ones),
-            # and once after setup or an upgrade.
+            # Read every poll: a new session's snapshot can include new ones,
+            # and one made during a session is credited straight away (the
+            # snapshot only changes at the next sign-in).
             history = None
-            if tariff and (new_session or meter not in top_up_seen):
+            if tariff:
                 history = await self._async_fetch_top_ups(meter, path, today)
-            new_top_ups = None
+            new_top_ups = credit = None
             if history is not None:
                 top_ups[meter] = history_month(history, today)
                 readings.update(top_up_plan(top_ups[meter], tariff))
                 readings.update(last_top_up(history))
                 readings["top_up_advice"] = top_up_advice(top_ups[meter], tariff, unit)
                 ids = {top_up["id"] for top_up in history}
-                if meter in top_up_seen and new_session:
-                    new_top_ups = history_layers(history, ids - set(top_up_seen[meter]), tariff)
-                if new_session:
-                    top_up_seen[meter] = sorted(ids)
+                if meter in top_up_seen:
+                    known = set(top_up_seen[meter])
+                elif new_session:
+                    known = ids  # all in the new snapshot
                 else:
                     # First read: the anchor already includes what came before it.
                     signed_in = (anchor or {}).get("time", now.isoformat())[:19]
-                    top_up_seen[meter] = sorted(t["id"] for t in history if t["time"] <= signed_in)
+                    known = {t["id"] for t in history if t["time"] <= signed_in}
+                if new_session and meter in top_up_seen:
+                    new_top_ups = history_layers(history, ids - known, tariff)
+                elif not new_session and ids - known:
+                    credit = history_layers(history, ids - known, tariff)
+                top_up_seen[meter] = sorted(ids)
 
             if new_session:
-                if anchor and fresh:
-                    rates[meter] = learn_rate(anchor, units, balance, rates.get(meter))
+                # The last session's snapshot plus what was topped up during it.
+                previous = with_credit(anchor)
+                if previous and fresh:
+                    rates[meter] = learn_rate(previous, units, balance, rates.get(meter))
                 layers = None
                 if tariff:
                     # Price what's left: usage since the last sign-in comes off
                     # the old layers, and a top-up adds new ones.
                     used = (
-                        current_readings(anchor, usage_now, start, None, tariff)["used_since_sign_in"]
-                        if anchor
+                        current_readings(previous, usage_now, start, None, tariff)["used_since_sign_in"]
+                        if previous
                         else 0.0
                     )
                     layers, top_ups[meter], topped_up = settle_layers(
-                        anchor, units, balance, used, tariff, top_ups[meter], new_top_ups
+                        previous, units, balance, used, tariff, top_ups[meter], new_top_ups
                     )
                     if topped_up is not None:
                         _LOGGER.info("USMS %s top-up of B$%.2f seen at sign-in", meter, topped_up)
@@ -295,8 +306,11 @@ class UZMZDataUpdateCoordinator(DataUpdateCoordinator):
                 # An anchor from before 1.8.0: price its units once.
                 anchor = {**anchor, "layers": infer_layers(anchor["units"], anchor["balance"], tariff)}
                 anchors[meter] = anchor
+            if credit:
+                anchor = anchors[meter] = add_credit(anchor, credit)
+                _LOGGER.info("USMS %s top-up of B$%.2f seen during the session", meter, credit["amount"])
 
-            current = current_readings(anchor, usage_now, start, rates.get(meter), tariff)
+            current = current_readings(with_credit(anchor), usage_now, start, rates.get(meter), tariff)
             readings.update(current)
             if tariff:
                 readings.update(
@@ -416,6 +430,7 @@ class UZMZDataUpdateCoordinator(DataUpdateCoordinator):
             or not entry.data.get(CONF_PASSWORD)
             or entry.data.get(CONF_AUTO_SIGN_IN_BLOCKED)
             or entry.data.get(CONF_AUTO_SIGN_IN_TRIED)
+            or self._signing_in
         ):
             return False
 
@@ -455,6 +470,65 @@ class UZMZDataUpdateCoordinator(DataUpdateCoordinator):
         # The one attempt for this session, even across restarts.
         self._async_update_entry_data({CONF_AUTO_SIGN_IN_TRIED: True})
         async_dismiss(self.hass, AUTO_SIGN_IN_NOTIFICATION_ID)
+        error = await self._async_try_sign_in()
+        if error is not None:
+            _LOGGER.warning("Automatic USMS sign-in failed: %s", error)
+            self._auto_sign_in_error = error
+            return False
+
+        _LOGGER.info("Signed in to USMS again automatically")
+        async_create(
+            self.hass,
+            f"USMS ended the session, so UZMZ signed in again by itself at "
+            f"{datetime.now(BRUNEI_TZ).strftime('%H:%M')}. Readings are back.",
+            title="UZMZ — Signed in again",
+            notification_id=AUTO_SIGN_IN_NOTIFICATION_ID,
+        )
+        return True
+
+    def can_sign_in(self) -> Optional[str]:
+        """Why UZMZ can't sign in by itself now, or None if it can."""
+        entry = self.config_entry
+        if not entry.options.get(CONF_SAVE_PASSWORD, False) or not entry.data.get(CONF_PASSWORD):
+            return "Turn on Remember password in UZMZ's options, then sign in once with Reconfigure."
+        if entry.data.get(CONF_AUTO_SIGN_IN_BLOCKED):
+            return "USMS rejected the saved password. Sign in with Reconfigure."
+        if self._signing_in:
+            return "UZMZ is already signing in."
+        return None
+
+    async def async_sign_in_now(self) -> None:
+        """Sign in again now with the saved password: one attempt, from the button.
+
+        Raises HomeAssistantError if it isn't allowed or doesn't work (a
+        captcha, a rejected password), so the user can sign in with
+        Reconfigure instead. Ends a USMS website/app session, like any login.
+        """
+        if (reason := self.can_sign_in()) is not None:
+            raise HomeAssistantError(reason)
+        self._signing_in = True
+        try:
+            error = await self._async_try_sign_in()
+        finally:
+            self._signing_in = False
+        if error is not None:
+            _LOGGER.warning("USMS sign-in from the button failed: %s", error)
+            raise HomeAssistantError(f"Couldn't sign in to USMS: {error}. Sign in with Reconfigure.")
+        _LOGGER.info("Signed in to USMS again from the button")
+        self._async_cancel_auto_sign_in()
+        async_dismiss(self.hass, AUTO_SIGN_IN_NOTIFICATION_ID)
+        # A reauth prompt from the ended session is answered now.
+        for flow in self.config_entry.async_get_active_flows(self.hass, {SOURCE_REAUTH}):
+            self.hass.config_entries.flow.async_abort(flow["flow_id"])
+        await self.async_refresh()
+
+    async def _async_try_sign_in(self) -> Optional[str]:
+        """One sign-in with the saved password; None on success, else why not.
+
+        On success self.client holds the new session and the entry is marked
+        for re-anchoring, as after a manual sign-in.
+        """
+        entry = self.config_entry
         client = USMSClient(entry.data.get(CONF_BASE_URL, DEFAULT_BASE_URL))
         try:
             signed_in = await self.hass.async_add_executor_job(
@@ -473,15 +547,11 @@ class UZMZDataUpdateCoordinator(DataUpdateCoordinator):
 
         if error is not None:
             client.close()
-            _LOGGER.warning("Automatic USMS sign-in failed: %s", error)
-            self._auto_sign_in_error = error
-            return False
+            return error
 
-        _LOGGER.info("Signed in to USMS again automatically")
         old, self.client = self.client, client
         old.close()
         entry.async_on_unload(client.close)
-        # A new session: re-anchor the usage tracking, as after a manual sign-in.
         data = {
             key: value
             for key, value in entry.data.items()
@@ -490,14 +560,7 @@ class UZMZDataUpdateCoordinator(DataUpdateCoordinator):
         data.update({CONF_SESSION_COOKIES: client.get_cookies(), CONF_FRESH_SESSION: True})
         self.hass.config_entries.async_update_entry(entry, data=data)
         self._session_expired = False
-        async_create(
-            self.hass,
-            f"USMS ended the session, so UZMZ signed in again by itself at "
-            f"{datetime.now(BRUNEI_TZ).strftime('%H:%M')}. Readings are back.",
-            title="UZMZ — Signed in again",
-            notification_id=AUTO_SIGN_IN_NOTIFICATION_ID,
-        )
-        return True
+        return None
 
     async def _async_sign_in_when_due(self, _now: datetime) -> None:
         self._auto_sign_in_timer = None
