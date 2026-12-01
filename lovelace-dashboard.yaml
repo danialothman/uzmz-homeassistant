@@ -91,6 +91,18 @@ views:
           perform_action: homeassistant.update_entity
           target:
             entity_id: sensor.uzmz_electric_meter_electric_remaining_balance
+      # Needs Remember password; one sign-in attempt per press.
+      - type: button
+        name: Sign in again
+        icon: mdi:login
+        action_name: Sign in
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.uzmz_integration_sign_in_again
+          confirmation:
+            text: Sign in to USMS again now? One attempt with the saved password. It ends a USMS website or app session that is open right now.
   - type: grid
     cards:
     - type: heading
