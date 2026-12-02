@@ -17,9 +17,10 @@ published tariff bands apply to the units bought in a calendar month
 ("Tiered rates restart each month. Top-ups earlier in the month use up the
 cheaper blocks first.", as USMS Calculator by brunei.app explains it:
 https://usmscalculator.brunei.app/), and the balance is what the remaining
-units cost. Units are used oldest first. So for electricity and water UZMZ keeps the
-remaining units as priced layers (oldest first), checked against USMS's own
-balance at every sign-in:
+units cost. Units left from earlier months are used first, most expensive
+first; then this month's, oldest first. So for electricity and water UZMZ
+keeps the remaining units as priced layers in that order (`order_layers`),
+checked against USMS's own balance at every sign-in:
 
 - a top-up (units and balance up by more than usage explains) adds layers,
   priced by the units already bought that month;
@@ -159,6 +160,38 @@ def use_layers(layers: list[list[float]], used: float) -> tuple[float, list[list
     if left > 1e-9 and layers:
         cost += left * layers[-1][1]
     return cost, rest
+
+
+def order_layers(layers: list[list[float]], bought: Optional[float]) -> list[list[float]]:
+    """The layers in the order USMS uses them, given the units bought this month.
+
+    Units left from earlier months go first, most expensive first; this
+    month's purchases follow, oldest first (seen 2026-11/12: October's water
+    at B$0.44 before October's B$0.11 and a November B$0.11 top-up; December's
+    electricity at B$0.01 before B$0.08). Leftovers are used up before this
+    month's units, so the last min(bought, total) units are this month's.
+    Unknown purchases (None) leave the order as it is.
+    """
+    if bought is None:
+        return layers
+    fresh = max(0.0, min(bought, sum(units for units, _ in layers)))
+    carried: list[list[float]] = []
+    this_month: list[list[float]] = []
+    for units, rate in reversed(layers):
+        take = min(units, fresh)
+        fresh -= take
+        if take > 1e-9:
+            this_month.insert(0, [round(take, 3), rate])
+        if units - take > 1e-9:
+            carried.insert(0, [round(units - take, 3), rate])
+    return sorted(carried, key=lambda layer: -layer[1]) + this_month
+
+
+def ordered(anchor: Optional[dict[str, Any]], bought: Optional[float]) -> Optional[dict[str, Any]]:
+    """The anchor with its layers in USMS's order (see order_layers)."""
+    if not anchor or anchor.get("layers") is None:
+        return anchor
+    return {**anchor, "layers": order_layers(anchor["layers"], bought)}
 
 
 def infer_layers(units: float, balance: float, tariff) -> list[list[float]]:
@@ -321,7 +354,7 @@ def settle_layers(
     amount topped up since the previous sign-in (None if there wasn't one).
     """
     if not previous:
-        return infer_layers(units, balance, tariff), top_ups, None
+        return order_layers(infer_layers(units, balance, tariff), top_ups.get("units")), top_ups, None
     # Anchors from before 1.8.0 have no layers yet.
     old = previous.get("layers")
     if old is None:
@@ -330,11 +363,12 @@ def settle_layers(
     if new_top_ups is not None:
         # Exact: everything bought is known, so the meter's drop is the usage.
         credited = new_top_ups["units"]
-        _, layers = use_layers(old, max(0.0, previous["units"] + credited - units))
-        layers = layers + new_top_ups["layers"]
+        layers = order_layers(old + new_top_ups["layers"], top_ups.get("units"))
+        _, layers = use_layers(layers, max(0.0, previous["units"] + credited - units))
         topped_up = new_top_ups["amount"] if credited else None
-        return _checked(layers, units, balance, tariff), top_ups, topped_up
+        return _checked(layers, units, balance, tariff, top_ups), top_ups, topped_up
 
+    old = order_layers(old, top_ups.get("units"))
     cost, layers = use_layers(old, used)
     bought = units - (previous["units"] - used)
     amount = balance - (previous["balance"] - cost)
@@ -348,15 +382,17 @@ def settle_layers(
         # No top-up: the meter's own drop is the most exact usage figure.
         _, layers = use_layers(old, max(0.0, previous["units"] - units))
 
-    return _checked(layers, units, balance, tariff), top_ups, topped_up
+    return _checked(layers, units, balance, tariff, top_ups), top_ups, topped_up
 
 
-def _checked(layers: list[list[float]], units: float, balance: float, tariff) -> list[list[float]]:
+def _checked(
+    layers: list[list[float]], units: float, balance: float, tariff, top_ups: dict[str, Any]
+) -> list[list[float]]:
     """The layers, or new ones from the balance if they don't match USMS's figures."""
     total = sum(layer_units for layer_units, _ in layers)
     if abs(total - units) > MIN_TOP_UP_UNITS or abs(layers_value(layers) - balance) > LAYERS_TOLERANCE:
-        return infer_layers(units, balance, tariff)
-    return layers
+        layers = infer_layers(units, balance, tariff)
+    return order_layers(layers, top_ups.get("units"))
 
 
 def top_up_plan(top_ups: dict[str, Any], tariff) -> dict[str, Any]:

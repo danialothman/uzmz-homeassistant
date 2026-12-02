@@ -196,7 +196,7 @@ USMS's home page keeps showing the readings from the moment you signed in, for a
 3. Shows **remaining units = units at sign-in − usage since**. This matches what USMS shows after a fresh sign-in.
 4. Shows **balance = balance at sign-in − cost of the usage since**. This is an **estimate**, and it returns to USMS's exact figure at every sign-in. The cost comes from [what your units cost when you bought them](#top-up-prices).
 
-The balance sensors show how each reading was calculated in their attributes: `estimated`, `balance_method` (`top-up prices`, `learned rate` or `average rate`), `rate` (what the units you're using now cost), `price_layers` (the units left at each price, oldest first), `used_since_sign_in`, `month_to_date` (this month's usage, for information), `sign_in_units`, `sign_in_balance`, `sign_in_date`, `rate_is_average`. `approximate` is true when the sign-in time wasn't known, for example right after upgrading from an older version.
+The balance sensors show how each reading was calculated in their attributes: `estimated`, `balance_method` (`top-up prices`, `learned rate` or `average rate`), `rate` (what the units you're using now cost), `price_layers` (the units left at each price, in the order USMS uses them: units left from earlier months first, most expensive first, then this month's, oldest first), `used_since_sign_in`, `month_to_date` (this month's usage, for information), `sign_in_units`, `sign_in_balance`, `sign_in_date`, `rate_is_average`. `approximate` is true when the sign-in time wasn't known, for example right after upgrading from an older version.
 
 ### Top-up prices
 

@@ -198,6 +198,9 @@ def test_older_anchor_counts_only_days_it_covered():
 # ----- top-ups -----
 
 OCTOBER = {"month": "2026-10", "units": 0.0}
+# After the 1 Oct B$250 top-up: the layers are this month's purchases.
+OCTOBER_BOUGHT = {"month": "2026-10", "units": 3320.0}
+UNKNOWN = {"month": "2026-10", "units": None}
 
 
 def test_layers_are_inferred_from_the_balance():
@@ -248,11 +251,11 @@ def test_usage_between_sign_ins_comes_off_the_front():
     previous = {"units": 1578.857, "balance": 152.70, "layers": [[259.285, 0.08], [1319.572, 0.1]]}
 
     layers, top_ups, amount = usage.settle_layers(
-        previous, 1435.55, 141.24, 143.0, usage.ELECTRIC_TARIFF, OCTOBER
+        previous, 1435.55, 141.24, 143.0, usage.ELECTRIC_TARIFF, OCTOBER_BOUGHT
     )
 
     assert amount is None
-    assert top_ups == OCTOBER
+    assert top_ups == OCTOBER_BOUGHT
     # The meter's own drop (143.307) is used, not the reports' 143.0.
     assert layers == [[115.978, 0.08], [1319.572, 0.1]]
 
@@ -260,7 +263,7 @@ def test_usage_between_sign_ins_comes_off_the_front():
 def test_layers_that_dont_match_the_balance_are_inferred_again():
     previous = {"units": 1000.0, "balance": 100.0, "layers": [[1000.0, 0.1]]}
 
-    layers, _, _ = usage.settle_layers(previous, 900.0, 80.0, 100.0, usage.ELECTRIC_TARIFF, OCTOBER)
+    layers, _, _ = usage.settle_layers(previous, 900.0, 80.0, 100.0, usage.ELECTRIC_TARIFF, UNKNOWN)
 
     assert layers == usage.infer_layers(900.0, 80.0, usage.ELECTRIC_TARIFF)
 
@@ -508,7 +511,7 @@ def test_history_top_up_is_added_exactly_at_sign_in():
     new = usage.history_layers(HISTORY, {"T2"}, usage.ELECTRIC_TARIFF)
 
     layers, _, amount = usage.settle_layers(
-        previous, 3421.788, 260.17, 0.0, usage.ELECTRIC_TARIFF, OCTOBER, new
+        previous, 3421.788, 260.17, 0.0, usage.ELECTRIC_TARIFF, OCTOBER_BOUGHT, new
     )
 
     assert amount == 250.0
@@ -520,7 +523,7 @@ def test_history_with_nothing_new_is_plain_usage():
     nothing = usage.history_layers(HISTORY, set(), usage.ELECTRIC_TARIFF)
 
     layers, _, amount = usage.settle_layers(
-        previous, 1435.55, 141.24, 143.0, usage.ELECTRIC_TARIFF, OCTOBER, nothing
+        previous, 1435.55, 141.24, 143.0, usage.ELECTRIC_TARIFF, OCTOBER_BOUGHT, nothing
     )
 
     assert amount is None
@@ -589,8 +592,73 @@ def test_next_sign_in_after_a_credited_top_up_is_plain_usage():
     nothing = {"layers": [], "units": 0.0, "amount": 0.0}
 
     layers, _, amount = usage.settle_layers(
-        usage.with_credit(anchor), 3323.707, 250.37, 0.0, usage.ELECTRIC_TARIFF, OCTOBER, nothing
+        usage.with_credit(anchor), 3323.707, 250.37, 0.0, usage.ELECTRIC_TARIFF, {"month": "2026-12", "units": 3320.0}, nothing
     )
 
     assert amount is None
     assert layers == [[3.707, 0.1], [600.0, 0.01], [1400.0, 0.08], [1320.0, 0.1]]
+
+
+# ----- the order USMS uses units in -----
+
+
+def test_leftovers_from_earlier_months_go_first_most_expensive_first():
+    # Real November water: October's units, all left over; USMS charged 0.44.
+    assert usage.order_layers([[50.226, 0.11], [26.58, 0.44]], 0.0) == [[26.58, 0.44], [50.226, 0.11]]
+    # A November top-up comes after the leftovers, cheap or not.
+    assert usage.order_layers([[50.226, 0.11], [26.58, 0.44], [54.54, 0.11]], 54.54) == [
+        [26.58, 0.44], [50.226, 0.11], [54.54, 0.11],
+    ]
+
+
+def test_this_months_units_keep_their_order():
+    layers = [[3.707, 0.1], [600.0, 0.01], [1400.0, 0.08], [1320.0, 0.1]]
+    assert usage.order_layers(layers, 3320.0) == layers
+    # Unknown purchases: as it is.
+    assert usage.order_layers([[1.0, 0.11], [1.0, 0.44]], None) == [[1.0, 0.11], [1.0, 0.44]]
+
+
+def test_this_months_part_can_split_a_layer():
+    assert usage.order_layers([[10.0, 0.11], [10.0, 0.44]], 5.0) == [[5.0, 0.44], [10.0, 0.11], [5.0, 0.44]]
+
+
+def test_water_leftovers_settle_in_usms_order():
+    # Real: 1 Dec 18:20 117.148 m3 / B$16.97 (stored cheap first), then
+    # 2 Dec 15:31 116.095 / 16.51 with nothing bought in December.
+    previous = {"units": 117.148, "balance": 16.97, "layers": [[104.773, 0.11], [12.375, 0.44]]}
+    nothing = {"layers": [], "units": 0.0, "amount": 0.0}
+
+    layers, _, _ = usage.settle_layers(
+        previous, 116.095, 16.51, 1.053, usage.WATER_TARIFF, {"month": "2026-12", "units": 0.0}, nothing
+    )
+
+    assert layers == [[11.322, 0.44], [104.773, 0.11]]
+    assert round(usage.layers_value(layers), 2) == 16.51
+
+
+def test_electric_december_is_oldest_first():
+    # Real: 1 Dec 18:20 3323.707 kWh / B$250.37, 2 Dec 15:31 3223.889 / 249.03:
+    # the leftover 3.707 at 0.10, then December's B$0.01 units.
+    previous = {
+        "units": 3323.707, "balance": 250.37,
+        "layers": [[3.707, 0.1], [600.0, 0.01], [1400.0, 0.08], [1320.0, 0.1]],
+    }
+    nothing = {"layers": [], "units": 0.0, "amount": 0.0}
+
+    layers, _, _ = usage.settle_layers(
+        previous, 3223.889, 249.03, 99.818, usage.ELECTRIC_TARIFF, {"month": "2026-12", "units": 3320.0}, nothing
+    )
+
+    assert layers == [[503.889, 0.01], [1400.0, 0.08], [1320.0, 0.1]]
+
+
+def test_estimate_between_sign_ins_charges_leftovers_first():
+    anchor = usage.make_anchor(
+        116.095, 16.51, dt.date(2026, 12, 2), {"2026-12-02": 0.0}, False,
+        layers=[[104.763, 0.11], [11.332, 0.44]],
+    )
+    now = usage.current_readings(
+        usage.ordered(anchor, 0.0), {"2026-12-02": 1.0}, dt.date(2026, 12, 2), None, usage.WATER_TARIFF
+    )
+    assert now["remaining_balance"] == 16.07
+    assert now["rate"] == 0.44

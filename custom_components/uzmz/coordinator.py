@@ -45,6 +45,7 @@ from .usage import (
     with_credit,
     average_daily_use,
     current_readings,
+    ordered,
     history_layers,
     history_month,
     infer_layers,
@@ -275,7 +276,7 @@ class UZMZDataUpdateCoordinator(DataUpdateCoordinator):
 
             if new_session:
                 # The last session's snapshot plus what was topped up during it.
-                previous = with_credit(anchor)
+                previous = ordered(with_credit(anchor), (top_ups.get(meter) or {}).get("units"))
                 if previous and fresh:
                     rates[meter] = learn_rate(previous, units, balance, rates.get(meter))
                 layers = None
@@ -310,7 +311,12 @@ class UZMZDataUpdateCoordinator(DataUpdateCoordinator):
                 anchor = anchors[meter] = add_credit(anchor, credit)
                 _LOGGER.info("USMS %s top-up of B$%.2f seen during the session", meter, credit["amount"])
 
-            current = current_readings(with_credit(anchor), usage_now, start, rates.get(meter), tariff)
+            # In USMS's order: leftovers from earlier months first, most
+            # expensive first (this also reorders them on the 1st).
+            bought = (top_ups.get(meter) or {}).get("units") if tariff else None
+            current = current_readings(
+                ordered(with_credit(anchor), bought), usage_now, start, rates.get(meter), tariff
+            )
             readings.update(current)
             if tariff:
                 readings.update(
